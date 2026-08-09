@@ -1,0 +1,57 @@
+﻿[package]
+name = "pico-hdmi-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Rust bindings to the pico_hdmi HSTX HDMI/DVI library for the RP2350, with a core-1 scanout task and a core-0 framebuffer"
+repository = "https://github.com/fliperama86/pico_hdmi"
+categories = ["embedded", "no-std", "hardware-support"]
+keywords = ["rp2350", "hdmi", "hstx", "dvi", "framebuffer"]
+
+[dependencies]
+cortex-m = "0.7"
+rp235x-hal = { version = "0.4", features = ["critical-section-impl"] }
+embedded-graphics-core = { version = "0.4", optional = true }
+defmt = { version = "1", optional = true }
+
+[build-dependencies]
+cc = "1"
+
+[features]
+default = ["mode-640x480", "precomposed"]
+
+# --- Output timing (pick exactly one) ---
+mode-640x480 = []
+mode-320x240 = []
+mode-1280x720 = []
+# Sub-variants of mode-1280x720
+mode-720p50 = []
+mode-720p-rb = []
+
+# Precomposed active-line templates + native 16-bit scanout. Required for the
+# zero-copy path where DMA reads the framebuffer directly.
+precomposed = []
+
+embedded-graphics = ["dep:embedded-graphics-core"]
+
+# Upstream's "Frank-style" HSTX pads: 2 mA drive, slow slew, input buffers off.
+# Worth trying if a sink struggles to lock onto the default 12 mA fast pads.
+frank-pads = []
+
+# Only for building this crate's examples: makes build.rs supply the `memory.x`
+# that cortex-m-rt's linker script needs. A library must not push a memory map
+# onto its dependents, so this is never on by default.
+examples = []
+
+[[example]]
+name = "feather_bouncing_box"
+required-features = ["examples"]
+
+[profile.release]
+# The scanline path runs to a hard per-line deadline; never ship it unoptimised.
+opt-level = 3
+lto = "fat"
+debug = 2
+
+[package.metadata.docs.rs]
+targets = ["thumbv8m.main-none-eabihf"]
