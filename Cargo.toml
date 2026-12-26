@@ -25,6 +25,7 @@ default = ["mode-640x480"]
 # Video mode: pick one.
 mode-640x480 = []
 mode-320x240 = []
+# Not recommended: 720p overclocks the chip. See the README.
 mode-1280x720 = []
 # Variants of mode-1280x720.
 mode-720p50 = []
