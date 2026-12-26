@@ -1,21 +1,16 @@
-//! HSTX pin assignment.
-//!
-//! The RP2350 can route each TMDS lane to any pair within GPIO 12-19, so the
-//! mapping is board-specific. A pinout must use every GPIO from 12 through 19
-//! exactly once.
+//! HSTX pin assignment: four pairs, using each of GPIO 12-19 once.
 
-/// One pseudo-differential pair, named by signal polarity.
+/// A differential pair.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(C)]
 pub struct HstxPair {
-    /// GPIO carrying the `+` side of the pair.
+    /// `+` GPIO.
     pub positive_gpio: u8,
-    /// GPIO carrying the `-` side of the pair.
+    /// `-` GPIO.
     pub negative_gpio: u8,
 }
 
 impl HstxPair {
-    /// A pair from its two GPIO numbers, both of which must be in 12..=19.
+    /// A pair from two GPIO numbers.
     pub const fn new(positive_gpio: u8, negative_gpio: u8) -> Self {
         Self {
             positive_gpio,
@@ -24,20 +19,17 @@ impl HstxPair {
     }
 }
 
-/// Complete HSTX pinout. `data[0]`, `data[1]` and `data[2]` are the *logical*
-/// TMDS channels, which in HDMI carry blue, green and red respectively.
+/// Which GPIOs carry which signals.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[repr(C)]
 pub struct HstxPinout {
-    /// TMDS clock pair.
+    /// Clock pair.
     pub clock: HstxPair,
-    /// TMDS data lanes 0 (blue), 1 (green) and 2 (red).
+    /// Lanes 0 (blue), 1 (green) and 2 (red).
     pub data: [HstxPair; 3],
 }
 
 impl HstxPinout {
-    /// The pico_hdmi / pico-sdk default: CLK on GPIO 12/13 and lanes 0-2 on
-    /// GPIO 14/15, 16/17 and 18/19.
+    /// The pico-sdk default: clock on 12/13, lanes 0-2 on 14/15, 16/17, 18/19.
     pub const fn pico_sdk_default() -> Self {
         Self {
             clock: HstxPair::new(13, 12),
@@ -49,22 +41,9 @@ impl HstxPinout {
         }
     }
 
-    /// Adafruit Feather RP2350 HSTX port (also matches Adafruit's other
-    /// HSTX-to-HDMI boards):
+    /// Adafruit Feather RP2350: clock on 14/15, lanes 0-2 on 12/13, 16/17, 18/19.
     ///
-    /// | signal | GPIO |
-    /// |--------|------|
-    /// | CKP / CKN | 14 / 15 |
-    /// | blue  (TMDS channel 0) | 12 / 13 |
-    /// | green (TMDS channel 1) | 16 / 17 |
-    /// | red   (TMDS channel 2) | 18 / 19 |
-    ///
-    /// Note on lane numbering: some board documents label GPIO 18/19 as "D0"
-    /// and GPIO 12/13 as "D2", numbering the pairs in GPIO order rather than by
-    /// TMDS channel. This constant follows the TMDS/HDMI convention (channel 0
-    /// is blue), which is what pico_hdmi's `data[]` array means and what
-    /// CircuitPython's board definition for this board uses. If red and blue
-    /// come out swapped on your panel, use [`Self::feather_rp2350_lanes_reversed`].
+    /// If red and blue are swapped, use [`Self::feather_rp2350_lanes_reversed`].
     pub const fn feather_rp2350() -> Self {
         Self {
             clock: HstxPair::new(14, 15),
@@ -76,8 +55,7 @@ impl HstxPinout {
         }
     }
 
-    /// [`Self::feather_rp2350`] with TMDS channels 0 and 2 exchanged, i.e. the
-    /// literal reading of board docs that label GPIO 18/19 as "D0".
+    /// [`Self::feather_rp2350`] with lanes 0 and 2 swapped.
     pub const fn feather_rp2350_lanes_reversed() -> Self {
         Self {
             clock: HstxPair::new(14, 15),
@@ -89,8 +67,7 @@ impl HstxPinout {
         }
     }
 
-    /// Swap the polarity of every pair, for boards that wire the pairs the
-    /// other way round.
+    /// Swap `+` and `-` in every pair.
     pub const fn inverted(self) -> Self {
         const fn flip(p: HstxPair) -> HstxPair {
             HstxPair::new(p.negative_gpio, p.positive_gpio)
@@ -101,34 +78,17 @@ impl HstxPinout {
         }
     }
 
-    /// True if every GPIO from 12 through 19 is used exactly once. The C
-    /// library performs the same check; this lets callers find out early.
+    /// True if each of GPIO 12-19 is used once.
     pub const fn is_valid(&self) -> bool {
-        let mut seen: u32 = 0;
-        let pins = [
-            self.clock.positive_gpio,
-            self.clock.negative_gpio,
-            self.data[0].positive_gpio,
-            self.data[0].negative_gpio,
-            self.data[1].positive_gpio,
-            self.data[1].negative_gpio,
-            self.data[2].positive_gpio,
-            self.data[2].negative_gpio,
-        ];
-        let mut i = 0;
-        while i < pins.len() {
-            let pin = pins[i];
-            if pin < 12 || pin > 19 {
-                return false;
-            }
-            let bit = 1u32 << (pin - 12);
-            if seen & bit != 0 {
-                return false;
-            }
-            seen |= bit;
-            i += 1;
+        const fn bit(gpio: u8) -> u32 {
+            if gpio < 32 { 1 << gpio } else { 0 }
         }
-        seen == 0xff
+        const fn mask(pair: HstxPair) -> u32 {
+            bit(pair.positive_gpio) | bit(pair.negative_gpio)
+        }
+        // Eight pins can only make this mask by being GPIO 12-19 once each.
+        mask(self.clock) | mask(self.data[0]) | mask(self.data[1]) | mask(self.data[2])
+            == 0xff << 12
     }
 }
 
@@ -138,20 +98,19 @@ impl Default for HstxPinout {
     }
 }
 
-// Checked when the crate is compiled - `#[test]` would need a host build, and
-// this crate only compiles for the RP2350.
+// Compile-time tests; `#[test]` would need a host build.
 const _: () = {
     assert!(HstxPinout::pico_sdk_default().is_valid());
     assert!(HstxPinout::feather_rp2350().is_valid());
     assert!(HstxPinout::feather_rp2350_lanes_reversed().is_valid());
     assert!(HstxPinout::feather_rp2350().inverted().is_valid());
 
-    // A pinout that reuses a pair must be rejected.
+    // Reused pair.
     let mut dup = HstxPinout::feather_rp2350();
     dup.data[0] = dup.data[1];
     assert!(!dup.is_valid());
 
-    // As must one that reaches outside GPIO 12-19.
+    // GPIO outside 12-19.
     let mut out_of_range = HstxPinout::feather_rp2350();
     out_of_range.data[0].positive_gpio = 20;
     assert!(!out_of_range.is_valid());
