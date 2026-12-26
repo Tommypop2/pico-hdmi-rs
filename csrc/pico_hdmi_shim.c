@@ -153,6 +153,17 @@ void gpio_set_function(uint gpio, gpio_function_t fn)
     hw_clear_bits(&pads_bank0_hw->io[gpio], PADS_BANK0_GPIO0_ISO_BITS);
 }
 
+/// Only reached with the `frank-pads` feature, which turns the input buffers off
+/// on the HSTX pads.
+void gpio_set_input_enabled(uint gpio, bool enabled)
+{
+    if (enabled) {
+        hw_set_bits(&pads_bank0_hw->io[gpio], PADS_BANK0_GPIO0_IE_BITS);
+    } else {
+        hw_clear_bits(&pads_bank0_hw->io[gpio], PADS_BANK0_GPIO0_IE_BITS);
+    }
+}
+
 void gpio_set_slew_rate(uint gpio, enum gpio_slew_rate slew)
 {
     hw_write_masked(&pads_bank0_hw->io[gpio], (uint32_t)slew << PADS_BANK0_GPIO0_SLEWFAST_LSB,
@@ -224,11 +235,41 @@ bool pico_hdmi_rs_dma_irq_0_installed(void)
 // ============================================================================
 
 /**
- * Release the HSTX block from reset. The SDK runtime normally does this for
- * every peripheral at boot; rp235x-hal only unresets the blocks it wraps, and
- * it has no HSTX driver.
+ * Bring a block out of reset, but only if it is still held there.
+ *
+ * Skipping blocks that are already up matters: rp235x-hal's DMA driver resets
+ * the whole DMA block when it hands out channels, so if the application has
+ * already done that, re-resetting it here would wipe its configuration.
  */
-void pico_hdmi_rs_unreset_hstx(void)
+static void pico_hdmi_rs_unreset_if_held(reset_num_t block)
 {
-    unreset_block_num_wait_blocking(RESET_HSTX);
+    if (resets_hw->reset & (1u << block)) {
+        unreset_block_num_wait_blocking(block);
+    }
+}
+
+/**
+ * Release every block pico_hdmi touches from reset.
+ *
+ * RESETS_RESET comes out of power-on with all 29 blocks held (0x1fffffff). The
+ * pico-sdk runtime unresets almost everything during boot, but a Rust program
+ * has no such runtime: rp235x-hal only unresets the blocks whose drivers you
+ * actually construct. Any register access to a block still in reset is a bus
+ * fault, so without this, core 1 dies inside video_output_core1_run() the
+ * moment it configures a DMA channel.
+ *
+ * - HSTX: no rp235x-hal driver exists at all.
+ * - DMA: only unreset by `DMA::split()`, which a pico-hdmi-rs program need
+ *   never call, since pico_hdmi programs channels 0/1 directly.
+ * - BUSCTRL: core1_run raises the DMA's bus priority through it.
+ * - IO_BANK0 / PADS_BANK0: usually already up via `gpio::Pins::new`, but not
+ *   if the application never takes any pins.
+ */
+void pico_hdmi_rs_unreset_blocks(void)
+{
+    pico_hdmi_rs_unreset_if_held(RESET_HSTX);
+    pico_hdmi_rs_unreset_if_held(RESET_DMA);
+    pico_hdmi_rs_unreset_if_held(RESET_BUSCTRL);
+    pico_hdmi_rs_unreset_if_held(RESET_IO_BANK0);
+    pico_hdmi_rs_unreset_if_held(RESET_PADS_BANK0);
 }

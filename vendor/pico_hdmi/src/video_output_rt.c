@@ -61,6 +61,27 @@
 #define PICO_HDMI_LEGACY_240P_AVI_INFOFRAME 0
 #endif
 
+// Pixel repetition announced for 240p, decoupled from the AVI PB1/PB2 payload
+// above so the two can be chosen independently. They used to move together,
+// which made "legacy payload" and "PR=0" indistinguishable: a bench test that
+// turned the legacy payload off ALSO turned PR on, so a resulting black screen
+// could not be attributed to either one. The defaults below reproduce both
+// historical combinations exactly, and the interesting third point -- declare
+// the 4:3 picture aspect (PB2=0x18) while leaving PR at 0 -- is now reachable.
+//
+// Why it matters: 240p is VIC 0, and the legacy payload declares M1:M0 = 00,
+// "no picture aspect ratio". A sink then has nothing to frame 1280x240 with and
+// falls back to square pixels, which no scaler-side 4:3 setting can correct
+// because there is no declared aspect to correct. 480p is unaffected: VIC 1 is
+// defined as 640x480p 4:3, so its aspect arrives with the VIC.
+#ifndef PICO_HDMI_240P_PIXEL_REPETITION
+#if PICO_HDMI_LEGACY_240P_AVI_INFOFRAME
+#define PICO_HDMI_240P_PIXEL_REPETITION 0
+#else
+#define PICO_HDMI_240P_PIXEL_REPETITION 3
+#endif
+#endif
+
 // Elastic-blanking htrim registration/patching (see htrim_register_all() and
 // video_output_set_vblank_htrim_px()). Off by default: in the default
 // (non-genlock) build, scratch_x is exactly full, so no new code may reach
@@ -243,7 +264,18 @@ const video_mode_t video_mode_480_p = {
     .h_sync_width = 96,
     .h_back_porch = 48,
     .h_active_pixels = 640,
-    .v_front_porch = 10,
+    // Vertical blanking sits at the TOP of the frame counter (v_scanline 0 is
+    // the first front-porch line; active video runs from front+sync+back up to
+    // v_total -- see get_scanline_state()). Lines of v_total ABOVE that sum are
+    // bottom-of-frame blanking, and they are the only slack a genlock servo has
+    // when it shortens the frame by writing rt_v_total_lines: a vtotal below the
+    // sum wraps before the last active line, and the sink measures 479p. So the
+    // front porch is 2 lines short of the VESA 10, putting the sum at 523 --
+    // clear of the SNES genlock nominal 524 (GENLOCK_NOMINAL_VTOTAL_480) and of
+    // its acquire step down to 523. Invisible on the wire: v_total is unchanged,
+    // so those 2 lines just move from the head of the counter to its tail and
+    // every sync edge lands exactly where it did before.
+    .v_front_porch = 8,
     .v_sync_width = 2,
     .v_back_porch = 33,
     .v_active_lines = 480,
@@ -265,7 +297,13 @@ const video_mode_t video_mode_240_p = {
     .h_sync_width = 192,
     .h_back_porch = 96,
     .h_active_pixels = 1280,
-    .v_front_porch = 4,
+    // One line short of the NTSC 4 for the top-pinned-blanking reason spelled
+    // out at video_mode_480_p: the sum front+sync+back+active must clear the
+    // genlock nominal minus one acquire step. SNES genlocks 240p on THIS raster
+    // at nominal 262 (GENLOCK_NOMINAL_VTOTAL_240), so the sum has to be <= 261.
+    // Free, as at 480p: v_total is unchanged, so the line moves from the head of
+    // the frame counter to its tail and the waveform is untouched.
+    .v_front_porch = 3,
     .v_sync_width = 4,
     .v_back_porch = 14,
     .v_active_lines = 240,
@@ -276,7 +314,10 @@ const video_mode_t video_mode_240_p = {
     // reasoning as 480p above) defines PICO_HDMI_240P_HSTX_CLK_DIV=2 to keep
     // pixel/signal identical (clk_hstx stays 126 MHz; only clk_sys speeds up).
     // Unconditional (not genlock-specific): this is the standard-timing 240p
-    // descriptor, used whenever genlock is off (default) or not built.
+    // descriptor, used whenever genlock is off (default) or not built, and on
+    // SNES also WITH genlock -- 25.2M/(1600*262) = 60.115 Hz is already the
+    // SNES rate (the same frame period as its 480p nominal, 800*524 ==
+    // 1600*262), so it has no use for the MVS-retimed raster below.
     .hstx_clk_div = PICO_HDMI_240P_HSTX_CLK_DIV,
     .hstx_csr_clkdiv = 5,
     .hsync_positive = false,
@@ -323,20 +364,122 @@ const video_mode_t video_mode_240_p_genlock = {
 };
 #endif
 
-// Exact-clock 1280x720 CVT reduced blanking. The normal runtime firmware uses
-// a 320 MHz system/HSTX clock, so CSR /5 gives an exact 64 MHz pixel clock.
-// This is a non-CTA 59.979 Hz timing with H+/V- sync and VIC 0 metadata.
-const video_mode_t video_mode_720_p = {
-    .h_front_porch = 48,
-    .h_sync_width = 32,
-    .h_back_porch = 80,
+#if PICO_HDMI_240P_SNES_GENLOCK_RASTER
+// SNES genlock 240p raster, retimed so the servo's STANDING TRIM lands on zero.
+//
+// The stock 1600x262 raster runs 60.1145 Hz against the SNES's 60.0988, which
+// is 109 pixel clocks of frame error. htrim can only lengthen BLANKING lines,
+// so nulling that costs ~5 px on each of 22 blanking lines while the 240 active
+// lines stay at h_total. Since 240p announces AVI VIC 0, a sink has to
+// auto-measure, and a measurement window that is not frame-aligned averages
+// those two line lengths in varying proportion -- a RetroTink 4K in Proportional
+// scaling then blips its horizontal factor by ~1 px, continuously (bench
+// 2026-08-22; forcing trim to 0 stopped it, and 480p is immune only because
+// VIC 1 means it never measures).
+//
+// 1619x259 = 419,321 px against an ideal 419,309, so 12 px of error over 19
+// blanking lines: a standing trim of -0.6 px, i.e. the servo parks at 0 and
+// every line in the frame is the same length. No sawtooth to measure.
+// This is the ONLY combination in the whole search space (h_total 1560-1700,
+// v_total 258-275, h_blank >= 300) that lands under 2 px of standing trim.
+//
+// Porches: the 19 extra horizontal pixels go on the FRONT porch, which is free
+// -- active video is positioned from the sync edge, so only the line period
+// grows. Vertically the invariant is front+sync+back+active <= nominal-1, and
+// nominal is 259, so the three porches must fit in 18 where the stock raster
+// uses 21. v_front 3->2 is free (2 is the floor: v_scanline 0 and 1 carry the
+// AVI infoframe and the fine-htrim line). The remaining 2 come off the back
+// porch, which does shift the picture up by 2 lines.
+//
+// Line rate is 25.2M/1619 = 15.57 kHz, about 1.1% below NTSC's 15.734 kHz.
+// Sinks auto-measure this mode anyway, but a narrow 240p detection window is
+// the plausible failure mode if this raster is ever rejected.
+const video_mode_t video_mode_240_p_snes_genlock = {
+    .h_front_porch = 51,
+    .h_sync_width = 192,
+    .h_back_porch = 96,
+    .h_active_pixels = 1280,
+    .v_front_porch = 2,
+    .v_sync_width = 4,
+    .v_back_porch = 12,
+    .v_active_lines = 240,
+    .h_total_pixels = 1619,
+    .v_total_lines = 259,
+    .hstx_clk_div = PICO_HDMI_240P_HSTX_CLK_DIV,
+    .hstx_csr_clkdiv = 5,
+    .hsync_positive = false,
+    .vsync_positive = false,
+    .data_island_in_hsync = true,
+};
+#endif
+
+#if PICO_HDMI_240P_SNES_NATIVE_RASTER
+// 240p at a source's own dot period: 1280 active pixels holding a 256-pixel
+// source repeated 5x, on a 1707-pixel line. Intended for a 268.8 MHz clk_sys
+// (CSR /5 with PICO_HDMI_240P_HSTX_CLK_DIV=2 gives a 26.88 MHz pixel clock):
+// 5 / 26.88 MHz = 186.0 ns per source pixel against the SNES dot's 186.2 ns,
+// and 1280 / 1707 of the line is active against the SNES's 256 / 341. A sink
+// that derives pixel shape from timing (a RetroTINK-4K fed DV1 metadata)
+// then sees the source's real pixel aspect instead of square pixels.
+//
+// 26.88M / (1707 * 262) = 60.103 Hz, 29 px per frame short of the SNES's
+// 60.0988 Hz, so genlock at nominal 262 parks ~1.3 px of standing trim on
+// each blanking line. Horizontal sync and back porch are the stock 240p ones;
+// the extra 107 pixels are front porch. Vertical is the stock 240p raster,
+// whose blanking sum of 261 already satisfies the nominal-1 invariant.
+const video_mode_t video_mode_240_p_snes_native = {
+    .h_front_porch = 139,
+    .h_sync_width = 192,
+    .h_back_porch = 96,
     .h_active_pixels = 1280,
     .v_front_porch = 3,
+    .v_sync_width = 4,
+    .v_back_porch = 14,
+    .v_active_lines = 240,
+    .h_total_pixels = 1707,
+    .v_total_lines = 262,
+    .hstx_clk_div = PICO_HDMI_240P_HSTX_CLK_DIV,
+    .hstx_csr_clkdiv = 5,
+    .hsync_positive = false,
+    .vsync_positive = false,
+    .data_island_in_hsync = true,
+};
+#endif
+
+// Exact-clock 1280x720 reduced blanking at the CEA line period. The normal
+// runtime firmware uses a 320 MHz system/HSTX clock, so CSR /5 gives an exact
+// 64 MHz pixel clock; 1420 pixels per line is then 22.19 us, the same line
+// period as CEA 720p (1650 / 74.25 MHz), and 751 lines give a non-CTA
+// 60.01 Hz frame with H+/V- sync and VIC 0 metadata.
+//
+// The line period is the point. The previous geometry (1440x741, 22.5 us
+// lines) put 16.2 ms of active video in every frame where a CEA 720p source
+// has 16.0 ms, and at least one 4K TV's low-latency (game mode) path, which
+// chases the input with a partial-frame buffer sized for standard timing,
+// then displayed the bottom of the picture one frame late (2026-09-22:
+// reproduced on that geometry, clean on both this one and the CEA raster
+// below; the CEA raster's 372 MHz clock brings its own artifact back on the
+// same TV). Matching the standard line period keeps the active period at
+// 16.0 ms with the pixel clock unchanged.
+//
+// Horizontal blanking is 140 px. The 72 px back porch must hold a data
+// island plus the video preamble and guard band on active lines
+// (8 + 36 + 8 + 2 = 54), which leaves 18 px of control period; the front
+// porch is free space. The blanking lines sum to 749 against v_total 751 so
+// a runtime vtotal of 750 (the ~60.1 Hz genlock nominal) keeps every active
+// line through a one-line acquire step; the two spare lines are extra front
+// porch at the nominal 751.
+const video_mode_t video_mode_720_p = {
+    .h_front_porch = 36,
+    .h_sync_width = 32,
+    .h_back_porch = 72,
+    .h_active_pixels = 1280,
+    .v_front_porch = 4,
     .v_sync_width = 5,
-    .v_back_porch = 13,
+    .v_back_porch = 20,
     .v_active_lines = 720,
-    .h_total_pixels = 1440,
-    .v_total_lines = 741,
+    .h_total_pixels = 1420,
+    .v_total_lines = 751,
     .hstx_clk_div = 1,
     .hstx_csr_clkdiv = 5,
     .hsync_positive = true,
@@ -461,16 +604,21 @@ volatile uint32_t video_frame_count = 0;
 // DVI mode: when true, disables all HDMI Data Islands (pure DVI output, no audio)
 static bool dvi_mode = false;
 
-// Max active pixels across all modes (1280 for 240p/720p).
+// Capacity can be increased by a consumer supplying a wider custom mode.
+#ifndef PICO_HDMI_MAX_H_ACTIVE_PIXELS
+#define PICO_HDMI_MAX_H_ACTIVE_PIXELS 1280
+#endif
+
+// Max active pixels across all modes (1280 by default).
 // FEASIBILITY SPIKE (PICO_HDMI_PIXEL_FORMAT_RGB888, default OFF): one 32-bit
 // RGB888 word per pixel instead of two packed 16-bit RGB565 pixels per word,
 // so the buffer element type/width doubles in bytes (1280 x uint32_t vs
 // 1280 x uint16_t). Element count stays 1280 either way -- it is a pixel
 // count in the RGB888 case and a halfword (2px) count in the RGB565 case.
 #if PICO_HDMI_PIXEL_FORMAT_RGB888
-static uint32_t PICO_HDMI_LINE_BUFFER_ATTR line_buffer[1280] __attribute__((aligned(4)));
+static uint32_t PICO_HDMI_LINE_BUFFER_ATTR line_buffer[PICO_HDMI_MAX_H_ACTIVE_PIXELS] __attribute__((aligned(4)));
 #else
-static uint16_t PICO_HDMI_LINE_BUFFER_ATTR line_buffer[1280] __attribute__((aligned(4)));
+static uint16_t PICO_HDMI_LINE_BUFFER_ATTR line_buffer[PICO_HDMI_MAX_H_ACTIVE_PIXELS] __attribute__((aligned(4)));
 #endif
 
 #if PICO_HDMI_ACTIVE_LINE_DOUBLE_BUFFER
@@ -685,7 +833,9 @@ static uint32_t vblank_acr_vsync_on[64] HSTX_CMDLIST_ATTR;
 static uint32_t vblank_acr_vsync_off[64] HSTX_CMDLIST_ATTR;
 static uint32_t vblank_infoframe_vsync_on[64] HSTX_CMDLIST_ATTR;
 static uint32_t vblank_infoframe_vsync_off[64] HSTX_CMDLIST_ATTR;
-static uint32_t vblank_avi_infoframe[64] HSTX_CMDLIST_ATTR;
+// Sized for TWO islands: the AVI InfoFrame plus, when the consumer set one,
+// the SPD InfoFrame appended after the sync pulse (line_append_second_di()).
+static uint32_t vblank_avi_infoframe[128] HSTX_CMDLIST_ATTR;
 static uint32_t vblank_acr_vsync_on_len, vblank_acr_vsync_off_len;
 static uint32_t vblank_infoframe_vsync_on_len, vblank_infoframe_vsync_off_len;
 static uint32_t vblank_avi_infoframe_len;
@@ -1004,6 +1154,97 @@ static di_line_builder_fn_t rt_build_line_with_di = build_line_with_di;
 #define BUILD_LINE_WITH_DI(buf, di_words, vsync, active) build_line_with_di((buf), (di_words), (vsync), (active))
 #endif
 
+// ============================================================================
+// Second Data Island on a blanking line
+//
+// Appends an island, with its own preamble and guard bands, to an already
+// built NON-active DI line by splitting the line's trailing control
+// segment: ... [gap][preamble][island][rest]. Everything after the sync pulse
+// on a vertical-blanking line is control period, so an island may sit
+// anywhere in it (HDMI 1.4 5.2.3), and `rest` keeps the line length
+// unchanged. `rest` also remains the line's single "big repeat"
+// (> h_total/2), so htrim_register() still finds and trims it.
+//
+// This is how the SPD InfoFrame ships (video_output_set_spd_infoframe()):
+// as a second island on the AVI line, v_scanline 0. Two reasons, both hard
+// constraints: the scratch_x ISR handlers are at their link budget in the
+// fullest consumer builds, so no new line-selection code may go there; and
+// the shortest supported raster has a 2-line front porch whose lines 0 and 1
+// are both spoken for (AVI, fine trim), so no fixed extra line exists in
+// every mode. The gap keeps well over the >= 4 px of plain control HDMI wants
+// ahead of a preamble. Init-time only, never from the ISR.
+// ============================================================================
+#define SECOND_DI_GAP_PX 32
+
+static uint32_t line_append_second_di(uint32_t *buf, uint32_t len, const uint32_t *di_words, bool vsync)
+{
+    // A non-active DI line always ends RAW_REPEAT(tail), sync_h1, NOP.
+    uint32_t *const tail_cmd = &buf[len - 3];
+    const uint32_t sync_h1 = buf[len - 2];
+    const uint32_t tail = *tail_cmd & 0xFFFU;
+    const uint32_t preamble = vsync ? PREAMBLE_V0_H1 : PREAMBLE_V1_H1;
+    const uint32_t rt_h_total = (uint32_t)rt_h_front_porch + rt_h_sync_width + rt_h_back_porch + rt_h_active_pixels;
+    hard_assert(tail > SECOND_DI_GAP_PX + W_PREAMBLE + W_DATA_ISLAND);
+    const uint32_t rest = tail - SECOND_DI_GAP_PX - W_PREAMBLE - W_DATA_ISLAND;
+    hard_assert(rest >= rt_h_total / 2); // htrim_register()'s match window
+    *tail_cmd = HSTX_CMD_RAW_REPEAT | SECOND_DI_GAP_PX;
+
+    uint32_t *p = &buf[len];
+    *p++ = HSTX_CMD_RAW_REPEAT | W_PREAMBLE;
+    *p++ = preamble;
+    *p++ = HSTX_CMD_NOP;
+
+    *p++ = HSTX_CMD_RAW | W_DATA_ISLAND;
+    for (int i = 0; i < W_DATA_ISLAND; i++)
+        *p++ = di_words[i];
+    *p++ = HSTX_CMD_NOP;
+
+    *p++ = HSTX_CMD_RAW_REPEAT | rest;
+    *p++ = sync_h1;
+    *p++ = HSTX_CMD_NOP;
+    return (uint32_t)(p - buf);
+}
+
+// SPD InfoFrame strings, copied by video_output_set_spd_infoframe() and
+// consumed by build_all_command_lists(). Not sent until set.
+static char spd_vendor[8 + 1];
+static char spd_product[16 + 1];
+static uint8_t spd_device_info;
+static bool spd_enabled;
+
+static void spd_copy(char *dst, size_t dst_size, const char *src)
+{
+    size_t i = 0;
+    for (; src != NULL && src[i] != '\0' && i + 1 < dst_size; i++) {
+        dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+void video_output_set_spd_infoframe(const char *vendor, const char *product, uint8_t device_info)
+{
+    spd_copy(spd_vendor, sizeof(spd_vendor), vendor);
+    spd_copy(spd_product, sizeof(spd_product), product);
+    spd_device_info = device_info;
+    spd_enabled = true;
+}
+
+// DV1 SPD payload, set by video_output_set_spd_dv1(); takes precedence over
+// the strings above while enabled.
+static video_output_dv1_t spd_dv1;
+static char spd_dv1_name[14 + 1];
+static bool spd_dv1_enabled;
+
+void video_output_set_spd_dv1(const video_output_dv1_t *dv1)
+{
+    spd_dv1_enabled = (dv1 != NULL);
+    if (dv1 != NULL) {
+        spd_dv1 = *dv1;
+        spd_copy(spd_dv1_name, sizeof(spd_dv1_name), dv1->name);
+        spd_dv1.name = spd_dv1_name;
+    }
+}
+
 typedef struct {
     bool vsync_active;
     bool front_porch;
@@ -1075,11 +1316,28 @@ void video_output_perf_probe_read(uint32_t *fifo_min, uint32_t *irq_gap_max_us)
 }
 
 #define HTRIM_MAX_SLOTS 16
-#define HTRIM_LIMIT_PX 30
+// Trim range accepted by video_output_set_vblank_htrim_px(). The registered
+// big-repeat words carry hundreds of pixels, so ±60 keeps every count
+// positive and far under the 12-bit RAW_REPEAT field. CAVEAT: the (retired)
+// 240p elastic path multiplies the trim by its per-frame gain onto a single
+// line, and only stays in range for |px| <= 30 -- callers using elastic mode
+// must clamp themselves (the neopico genlock servo keeps ±30 outside 720p).
+#define HTRIM_LIMIT_PX 60
+// Fine (single-line) trim stage, layered on top of the uniform htrim_px:
+// htrim_fine_px EXTRA pixel clocks on ONE designated ordinary-blanking line
+// (the dormant 240p elastic template, reused). One fine step changes the
+// frame period by a single pixel clock (~16-40 ns) instead of one pixel on
+// every blanking line, which is far below what sink input re-measurement
+// reacts to (bench 2026-08-17: a RetroTink 4K audibly blipped its audio
+// path on roughly 1-in-20..40 uniform trim steps; fine steps are silent).
+// The clamp keeps the designated line's tail count (hundreds of px) far
+// from zero and the 12-bit RAW_REPEAT ceiling.
+#define HTRIM_FINE_LIMIT_PX 64
 static uint32_t *htrim_word[HTRIM_MAX_SLOTS];
 static uint16_t htrim_base[HTRIM_MAX_SLOTS];
 static uint8_t htrim_slots;
 static int16_t htrim_px;
+static int16_t htrim_fine_px;
 
 #if PICO_HDMI_VBLANK_HTRIM
 // ============================================================================
@@ -1138,8 +1396,7 @@ static void htrim_register(uint32_t *buf, uint32_t len, uint8_t *slots)
     // line and always < one full line. A fixed 1200-1600 px window only
     // ever matched the (now-deleted) 720p timing; at 480p the big repeat is
     // 688 px and never matched, silently disabling the whole servo.
-    const uint32_t rt_h_total =
-        (uint32_t)rt_h_front_porch + rt_h_sync_width + rt_h_back_porch + rt_h_active_pixels;
+    const uint32_t rt_h_total = (uint32_t)rt_h_front_porch + rt_h_sync_width + rt_h_back_porch + rt_h_active_pixels;
     for (uint32_t i = 0; i < len && *slots < HTRIM_MAX_SLOTS; i++) {
         const uint32_t count = buf[i] & 0xFFFU;
         if ((buf[i] >> 12) == 0x1 && count >= (rt_h_total / 2) && count < rt_h_total) {
@@ -1157,8 +1414,10 @@ static void htrim_register_all(void)
     // whenever templates are rebuilt, and a rebuild must not reset the servo
     // to zero mid-genlock.
     const int prev_px = htrim_px;
+    const int prev_fine = htrim_fine_px;
     htrim_slots = 0;
     htrim_px = 0;
+    htrim_fine_px = 0;
     uint8_t slots = 0;
     htrim_register(vblank_line_vsync_off, 9, &slots);
     htrim_register(vblank_line_vsync_on, 9, &slots);
@@ -1199,6 +1458,11 @@ static void htrim_register_all(void)
     if (prev_px) {
         video_output_set_vblank_htrim_px(prev_px);
     }
+    if (prev_fine) {
+        // AFTER the coarse restore so the single line's tail carries both
+        // stages (the fine setter re-patches it with px + fine).
+        video_output_set_vblank_htrim_fine_px(prev_fine);
+    }
 }
 
 int video_output_get_vblank_htrim_slots(void)
@@ -1210,6 +1474,33 @@ int video_output_get_vblank_htrim_px(void)
 {
     return (int)htrim_px;
 }
+
+#if PICO_HDMI_VBLANK_HTRIM
+// Out-of-line poster for the two fixed low blanking lines: the AVI
+// infoframe line (v_scanline 0) and the fine-trim single line (1). NOT in
+// either scratch bank (both sit at their link budgets in the fullest
+// firmware configurations); __not_in_flash keeps it XIP-safe. Runs twice
+// per frame, stores only -- placement is not latency-critical.
+static void __not_in_flash_func(htrim_low_post)(dma_channel_hw_t *ch, uint32_t v_scanline)
+{
+    if (v_scanline == 0) {
+        ch->read_addr = (uintptr_t)vblank_avi_infoframe;
+        ch->transfer_count = vblank_avi_infoframe_len;
+    } else {
+        ch->read_addr = (uintptr_t)vblank_elastic;
+        ch->transfer_count = vblank_elastic_len;
+    }
+}
+
+// Keep the fine-stage single line consistent with BOTH trim stages: it
+// replaces an ordinary (uniformly trimmed) blanking line, so its tail must
+// carry base + uniform px + fine px.
+static void htrim_fine_patch_word(void)
+{
+    vblank_elastic[vblank_elastic_len - 3] =
+        (0x1U << 12) | (uint32_t)((int32_t)htrim_elastic_base + (int32_t)htrim_px + (int32_t)htrim_fine_px);
+}
+#endif
 
 // Trim every blanking line by `px` pixel clocks (clamped). Safe to call from
 // the vsync callback: single aligned word writes, picked up by the lines
@@ -1241,6 +1532,41 @@ void video_output_set_vblank_htrim_px(int px)
     for (uint32_t i = 0; i < htrim_slots; i++) {
         *htrim_word[i] = (0x1U << 12) | (uint32_t)(htrim_base[i] + px);
     }
+#if PICO_HDMI_VBLANK_HTRIM
+    // The fine-stage single line is posted unconditionally (see the
+    // blanking handler), so its tail must track the uniform trim too.
+    htrim_fine_patch_word();
+#endif
+}
+
+// Fine (single-line) trim stage: apply `px` EXTRA pixel clocks to one
+// designated ordinary-blanking line, on top of the uniform per-line trim.
+// A 1 px step here changes the frame period by one pixel clock, so a servo
+// hunting in fine units never shows the sink a measurable timing change.
+// Same calling rules as video_output_set_vblank_htrim_px(). No-op while the
+// (retired) elastic mode owns the single line, and in non-VBLANK_HTRIM
+// builds.
+void video_output_set_vblank_htrim_fine_px(int px)
+{
+#if PICO_HDMI_VBLANK_HTRIM
+    if (px > HTRIM_FINE_LIMIT_PX)
+        px = HTRIM_FINE_LIMIT_PX;
+    if (px < -HTRIM_FINE_LIMIT_PX)
+        px = -HTRIM_FINE_LIMIT_PX;
+    if (htrim_elastic_mode)
+        return;
+    if ((int16_t)px == htrim_fine_px)
+        return;
+    htrim_fine_px = (int16_t)px;
+    htrim_fine_patch_word();
+#else
+    (void)px;
+#endif
+}
+
+int video_output_get_vblank_htrim_fine_px(void)
+{
+    return (int)htrim_fine_px;
 }
 
 #if PICO_HDMI_PRECOMPOSED_ACTIVE_LINES
@@ -1366,8 +1692,8 @@ static void __attribute__((noinline, noclone)) __scratch_y("")
     db_resolve_active_read_ptr(uint32_t line_mod3, uint32_t active_line)
 {
     db_active_read_ptr = ((g_scanline_level != 0U) && (line_mod3 != 1U) && (active_line > 2U))
-                              ? db_dim_buffers[db_front_idx]
-                              : db_buffers[db_front_idx];
+                             ? db_dim_buffers[db_front_idx]
+                             : db_buffers[db_front_idx];
 }
 
 static inline void __scratch_x("")
@@ -1500,6 +1826,21 @@ static inline void __scratch_x("")
     }
 }
 
+// Out-of-line (__scratch_y, noinline) ACR-line poster: the two-way template
+// choice costs ~24 bytes of SCRATCH_X inlined, and that bank sits at its
+// link budget in the fullest firmware configurations. A few calls per
+// frame, stores only.
+static void __scratch_y("") __attribute__((noinline)) acr_off_post(dma_channel_hw_t *ch)
+{
+    if (use_genlock_acr) {
+        ch->read_addr = (uintptr_t)genlock_acr_vsync_off;
+        ch->transfer_count = genlock_acr_vsync_off_len;
+    } else {
+        ch->read_addr = (uintptr_t)vblank_acr_vsync_off;
+        ch->transfer_count = vblank_acr_vsync_off_len;
+    }
+}
+
 static inline void __scratch_x("")
     video_output_handle_blanking(dma_channel_hw_t *ch, uint32_t v_scanline, bool send_acr, bool dma_pong)
 {
@@ -1511,17 +1852,34 @@ static inline void __scratch_x("")
         ch->transfer_count = 9;
     } else {
         if (send_acr) {
-            if (use_genlock_acr) {
-                ch->read_addr = (uintptr_t)genlock_acr_vsync_off;
-                ch->transfer_count = genlock_acr_vsync_off_len;
-            } else {
-                ch->read_addr = (uintptr_t)vblank_acr_vsync_off;
-                ch->transfer_count = vblank_acr_vsync_off_len;
-            }
+            acr_off_post(ch);
+#if PICO_HDMI_VBLANK_HTRIM
+        } else if (v_scanline == 0) {
+            // AVI infoframe line: fixed template, posted out-of-line to keep
+            // this scratch_x handler under its link budget.
+            htrim_low_post(ch, 0);
+        } else if (v_scanline == 1 && (htrim_px != 0 || htrim_fine_px != 0)) {
+            // Fine-trim single line: post the elastic template ONLY while there
+            // is actual trim to carry (genlock engaged). When both stages are
+            // zero -- every genlock-disabled build (e.g. SNES), and a perfectly
+            // centred servo -- fall through so v_scanline 1 is an ordinary
+            // audio-bearing blanking line instead. Posting the elastic (null-DI)
+            // line here every frame with no trim to apply made recent RetroTink
+            // 4K firmware chop 720p audio; a normal blanking line does not, and
+            // lenient sinks were unaffected either way. Line 1 stays checked
+            // ahead of BOTH DI paths so the exact-pacing "+fine" term stays
+            // truthful when the elastic line IS posted (a packet due on line 1
+            // goes out a line later; the accumulator holds it). Genlock-on is
+            // unchanged: its coarse trim is non-zero at steady state, so the
+            // elastic line is still posted every frame exactly as before.
+            htrim_low_post(ch, 1);
+        } else {
+#else
         } else if (v_scanline == 0) {
             ch->read_addr = (uintptr_t)vblank_avi_infoframe;
             ch->transfer_count = vblank_avi_infoframe_len;
         } else {
+#endif
 #if PICO_HDMI_PRECOMPOSED_ACTIVE_LINES
             if (compose_ring_built) {
                 const uint32_t *di = hstx_di_queue_get_audio_packet();
@@ -1556,32 +1914,13 @@ static inline void __scratch_x("")
                 // lines. Tail is always the last 3 words for both
                 // build_line_with_di() and build_line_with_di_backporch()
                 // when active==false: [RAW_REPEAT|count, sync, NOP].
-                //
-                // 240p elastic mode: only the single designated line carries
-                // the (much larger) whole-frame correction; every other
-                // ordinary-blanking line -- including dynamically-built
-                // audio-DI lines -- stays untouched at its base period.
-                if (htrim_elastic_mode) {
-                    if (v_scanline == htrim_elastic_scanline) {
-                        buf[vblank_di_len - 3] += (uint32_t)htrim_elastic_total;
-                    }
-                } else {
-                    buf[vblank_di_len - 3] += (uint32_t)(int32_t)htrim_px;
-                }
+                buf[vblank_di_len - 3] += (uint32_t)(int32_t)htrim_px;
 #endif
                 ch->read_addr = (uintptr_t)buf;
                 ch->transfer_count = vblank_di_len;
             } else {
-#if PICO_HDMI_VBLANK_HTRIM
-                if (htrim_elastic_mode && v_scanline == htrim_elastic_scanline) {
-                    ch->read_addr = (uintptr_t)vblank_elastic;
-                    ch->transfer_count = vblank_elastic_len;
-                } else
-#endif
-                {
-                    ch->read_addr = (uintptr_t)vblank_di_null;
-                    ch->transfer_count = vblank_di_null_len;
-                }
+                ch->read_addr = (uintptr_t)vblank_di_null;
+                ch->transfer_count = vblank_di_null_len;
             }
 #endif
         }
@@ -1752,13 +2091,33 @@ static void video_output_service_double_buffer_fill(void)
     // work rather than add it.
     //
     // The switch selects one of four SEPARATE tight loops, never a per-pixel
-    // branch: __uhadd8 halves each byte lane independently (UHADD8:
-    // res[i] = (a[i] + b[i]) >> 1, no masking, no cross-channel bleed),
-    // composed to match video_pipeline.h's per-8-bit-channel formulas exactly
-    // -- 50% (level 2) is a single uhadd8(v,0); 25%/75% compose two; 100%
-    // (fully black) needs none and must stay a store-only loop, since that is
-    // the cheapest kernel here and turning it into a load-modify-store was
-    // among the changes that broke the budget.
+    // branch. Under RGB888 (one 8:8:8 pixel per word) __uhadd8 halves each
+    // byte lane independently (UHADD8: res[i] = (a[i] + b[i]) >> 1, no
+    // masking, no cross-channel bleed), composed to match video_pipeline.h's
+    // per-8-bit-channel formulas exactly -- 50% (level 2) is a single
+    // uhadd8(v,0); 25%/75% compose two; 100% (fully black) needs none and
+    // must stay a store-only loop, since that is the cheapest kernel here and
+    // turning it into a load-modify-store was among the changes that broke
+    // the budget.
+    //
+    // Under RGB565 (two 5:6:5 pixels per word, the SNES build) byte lanes are
+    // NOT channels, so uhadd8 mixes colour bits across field boundaries: it
+    // bled red into green and green into blue on every dimmed row, which is
+    // what "messed colours + dark lines" at 720p was. The RGB565 kernels
+    // below shift the whole word instead and mask off the bits that crossed a
+    // field boundary, which is exact per-channel truncating division for
+    // powers of two -- 0x7BEF clears the two bits that >>1 carries in (the
+    // green MSB and the blue MSB), 0x39E7 the four that >>2 carries in.
+    //
+    // This does cost one more ALU op per word than the RGB888 kernels, but
+    // NOT more per line: an RGB565 word is two pixels, so these loops run
+    // half as many iterations over half as many loads and stores. Every level
+    // below is <= the total op count of the RGB888 kernel it replaces, which
+    // is the budget the 2026-08-06 measurement above validated. Level 1 is
+    // the one exception to exactness: its RGB888 form composes two uhadd8 as
+    // (v + (v>>1)) >> 1, whose intermediate overflows a 5-bit field when
+    // packed, so it is expressed as the borrow-free v - (v>>2) instead -- the
+    // same 3/4, differing from the 480p ladder by at most one LSB.
     if (g_scanline_level != 0U) {
         // dst32 (== db_fill_dst) is one of db_buffers[0]/db_buffers[1] by
         // construction (see the arm site above); derive the matching
@@ -1771,6 +2130,7 @@ static void video_output_service_double_buffer_fill(void)
 #else
         const uint32_t dim_words = rt_h_active_pixels / 2U;
 #endif
+#if PICO_HDMI_PIXEL_FORMAT_RGB888
         switch (g_scanline_level) {
             case 1U: // 25% strength -> 75% brightness: uhadd8(v, uhadd8(v,0))
                 for (uint32_t i = 0; i < dim_words; i++) {
@@ -1793,6 +2153,34 @@ static void video_output_service_double_buffer_fill(void)
                 }
                 break;
         }
+#else
+        // Packed RGB565: >>1 carries the red LSB into the green field and the
+        // green LSB into the blue field, >>2 carries two of each. The masks
+        // clear exactly those carried-in bits, in both pixels of the word.
+        switch (g_scanline_level) {
+            case 1U: // 25% strength -> 75% brightness: v - v/4 (borrow-free per field)
+                for (uint32_t i = 0; i < dim_words; i++) {
+                    const uint32_t v = dst32[i];
+                    dim32[i] = v - ((v >> 2) & 0x39E739E7U);
+                }
+                break;
+            case 3U: // 75% strength -> 25% brightness
+                for (uint32_t i = 0; i < dim_words; i++) {
+                    dim32[i] = (dst32[i] >> 2) & 0x39E739E7U;
+                }
+                break;
+            case 4U: // 100% strength: fully black, store-only (cheapest kernel, keep it that way)
+                for (uint32_t i = 0; i < dim_words; i++) {
+                    dim32[i] = 0U;
+                }
+                break;
+            default: // 2U: 50% strength -> 50% brightness
+                for (uint32_t i = 0; i < dim_words; i++) {
+                    dim32[i] = (dst32[i] >> 1) & 0x7BEF7BEFU;
+                }
+                break;
+        }
+#endif
     }
 }
 
@@ -1949,10 +2337,22 @@ static void configure_audio_packets(uint32_t sample_rate)
     vblank_infoframe_vsync_on_len = BUILD_LINE_WITH_DI(vblank_infoframe_vsync_on, island.words, true, false);
     hstx_encode_data_island(&island, &packet, false, di_hsync_active);
     vblank_infoframe_vsync_off_len = BUILD_LINE_WITH_DI(vblank_infoframe_vsync_off, island.words, false, false);
+
+    // The ACR/infoframe templates built above did not exist yet (len 0) when
+    // the mode-init htrim_register_all() ran, so without this re-scan those
+    // vblank lines stay untrimmed forever. That silently breaks the htrim
+    // audio-pacing model, which assumes EVERY blank line stretches by the
+    // trim: measured on hardware (SNES 480p genlock) the delivered audio
+    // rate ran ~24 ppm fast PER TRIM PX, overfilling the sink's audio FIFO
+    // into a periodic re-center (audible split-second mute every ~15 s).
+    htrim_register_all();
 }
 
 static void init_rt_from_mode(const video_mode_t *mode)
 {
+#if PICO_HDMI_MAX_H_ACTIVE_PIXELS > 1280
+    hard_assert(mode->h_active_pixels <= PICO_HDMI_MAX_H_ACTIVE_PIXELS);
+#endif
 #if PICO_HDMI_RT_RUNTIME_MODE_ATTRS
     hstx_packet_set_sync_polarity(mode->hsync_positive, mode->vsync_positive);
     rt_di_in_hsync = mode->data_island_in_hsync;
@@ -1993,7 +2393,8 @@ static void build_all_command_lists(const video_mode_t *mode)
     // exact-clock CVT-RB, so it uses VIC 0 with explicit 16:9 metadata.
     hstx_packet_t packet;
     hstx_data_island_t island;
-    const bool mode_is_240p = mode->v_active_lines == 240 && mode->h_active_pixels == 1280;
+    const bool mode_is_240p = mode->v_active_lines == 240 &&
+                              (mode->h_active_pixels == 1280 || mode->h_active_pixels == PICO_HDMI_MAX_H_ACTIVE_PIXELS);
     const bool mode_is_720p_rb = mode->v_active_lines == 720 && mode->h_active_pixels == 1280;
 #if PICO_HDMI_VBLANK_HTRIM
     // Retired on hardware evidence: elastic single-line trim did not fix the
@@ -2005,18 +2406,21 @@ static void build_all_command_lists(const video_mode_t *mode)
     // uniform-trim path as 480p/720p. Machinery kept compiled but dormant
     // for possible reuse.
     htrim_elastic_mode = false;
-    if (htrim_elastic_mode) {
-        htrim_elastic_scanline = 1; // see line-map comment above htrim_elastic_mode
-        htrim_elastic_gain = (uint16_t)(mode->v_total_lines - mode->v_active_lines);
-    }
+    // The single-line machinery is reused by the hybrid FINE trim stage
+    // (video_output_set_vblank_htrim_fine_px()), so its line selection is
+    // set up unconditionally: v_scanline 1 is an ordinary front-porch-tail
+    // blanking line in every supported raster (line 0 carries the AVI
+    // infoframe), visited every frame regardless of genlock's ±1 vtotal
+    // step (wraparound always revisits the low scanlines first).
+    htrim_elastic_scanline = 1;
+    htrim_elastic_gain = (uint16_t)(mode->v_total_lines - mode->v_active_lines);
 #endif
     uint8_t vic = (mode->v_active_lines == 480 && mode->h_active_pixels == 640) ? 1 : 0;
-    if (mode->v_active_lines == 720 && mode->h_total_pixels == 1650) vic = 4;
-#if PICO_HDMI_LEGACY_240P_AVI_INFOFRAME
-    uint8_t pixel_repetition = 0;
-#else
-    uint8_t pixel_repetition = mode_is_240p ? 3 : 0;
-#endif
+    if (mode->v_active_lines == 720 && mode->h_total_pixels == 1650)
+        vic = 4;
+    // Non-240p modes carry PR=0 in every configuration; only 240p is selectable
+    // (see PICO_HDMI_240P_PIXEL_REPETITION above).
+    uint8_t pixel_repetition = mode_is_240p ? PICO_HDMI_240P_PIXEL_REPETITION : 0;
     const bool di_hsync_active = data_island_hsync_active();
     if (mode_is_240p) {
         hstx_packet_set_avi_infoframe(&packet, vic, pixel_repetition);
@@ -2027,6 +2431,23 @@ static void build_all_command_lists(const video_mode_t *mode)
     }
     hstx_encode_data_island(&island, &packet, false, di_hsync_active);
     vblank_avi_infoframe_len = BUILD_LINE_WITH_DI(vblank_avi_infoframe, island.words, false, false);
+    if (spd_enabled || spd_dv1_enabled) {
+        // Second island, always after the sync pulse whichever side of it the
+        // mode puts the AVI island on, so it is encoded with hsync inactive.
+        if (spd_dv1_enabled) {
+            // DV1 positions count from the end of each sync pulse. The
+            // front-porch-only vtotal trims leave both back porches alone.
+            const uint16_t de_h = (uint16_t)(mode->h_back_porch + spd_dv1.x);
+            const uint16_t de_v = (uint16_t)(mode->v_back_porch + spd_dv1.y + 1U);
+            hstx_packet_set_spd_dv1_infoframe(&packet, spd_dv1.flags, spd_dv1.pixel_repetition, de_h, de_v,
+                                              spd_dv1.width, spd_dv1.height, spd_dv1.name);
+        } else {
+            hstx_packet_set_spd_infoframe(&packet, spd_vendor, spd_product, spd_device_info);
+        }
+        hstx_encode_data_island(&island, &packet, false, false);
+        vblank_avi_infoframe_len =
+            line_append_second_di(vblank_avi_infoframe, vblank_avi_infoframe_len, island.words, false);
+    }
 
     // Null DI command lists
     vblank_di_null_len =
@@ -2377,20 +2798,26 @@ void video_output_update_acr(uint32_t pixel_clock_hz)
 void video_output_htrim_update_audio_pacing(void)
 {
     static int16_t pacing_px_applied;
+    static int16_t pacing_fine_applied;
     static uint16_t pacing_vtotal_applied;
     const int16_t px = htrim_px;
+    const int16_t fine = htrim_fine_px;
     const uint16_t v_total = rt_v_total_lines;
-    if (px == pacing_px_applied && v_total == pacing_vtotal_applied) {
+    if (px == pacing_px_applied && fine == pacing_fine_applied && v_total == pacing_vtotal_applied) {
         return;
     }
     pacing_px_applied = px;
+    pacing_fine_applied = fine;
     pacing_vtotal_applied = v_total;
 
     const uint32_t h_total = video_output_active_mode->h_total_pixels;
     const uint32_t v_active = rt_v_active_lines;
     const uint32_t pclk = clock_get_hz(clk_hstx) / video_output_active_mode->hstx_csr_clkdiv;
 
-    int64_t frame_px = (int64_t)h_total * v_total + (int64_t)px * (int32_t)(v_total - v_active);
+    // The fine (single-line) trim stage adds exactly `fine` pixels to one
+    // blanking line per frame, so it enters the true frame pixel count as a
+    // plain additive term.
+    int64_t frame_px = (int64_t)h_total * v_total + (int64_t)px * (int32_t)(v_total - v_active) + fine;
     uint64_t num = ((uint64_t)current_sample_rate * (uint64_t)frame_px) << 16;
     uint64_t den64 = (uint64_t)v_total * pclk;
     uint32_t spl = (uint32_t)(num / den64);

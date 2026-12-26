@@ -1,4 +1,4 @@
-﻿[build]
+[build]
 target = "thumbv8m.main-none-eabihf"
 
 [target.thumbv8m.main-none-eabihf]

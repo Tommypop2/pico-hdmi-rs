@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "pico-hdmi-rs"
 version = "0.1.0"
 edition = "2024"
@@ -13,6 +13,12 @@ cortex-m = "0.7"
 rp235x-hal = { version = "0.4", features = ["critical-section-impl"] }
 embedded-graphics-core = { version = "0.4", optional = true }
 defmt = { version = "1", optional = true }
+
+[dev-dependencies]
+embedded-hal = "1"
+# Rendering engine for the `rendy3d_cube` example; expects its repository to be
+# checked out next to this one.
+rendy3d = { path = "../software-renderer/crates/renderer", default-features = false }
 
 [build-dependencies]
 cc = "1"
@@ -45,6 +51,14 @@ examples = []
 
 [[example]]
 name = "feather_bouncing_box"
+required-features = ["examples"]
+
+[[example]]
+name = "square_box"
+required-features = ["examples"]
+
+[[example]]
+name = "rendy3d_cube"
 required-features = ["examples"]
 
 [profile.release]

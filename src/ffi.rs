@@ -95,8 +95,10 @@ unsafe extern "C" {
     /// Seed the shim's clock table so `clock_get_hz()` can answer.
     pub fn pico_hdmi_rs_set_clock_hz(clock: u32, hz: u32);
 
-    /// Release the HSTX block from reset (no rp235x-hal driver owns it).
-    pub fn pico_hdmi_rs_unreset_hstx();
+    /// Release HSTX, DMA, BUSCTRL and the GPIO banks from reset, skipping any
+    /// block that is already up. All 29 blocks start held in reset, and no Rust
+    /// runtime clears them the way the pico-sdk's does.
+    pub fn pico_hdmi_rs_unreset_blocks();
 
     /// Call the DMA handler pico_hdmi installed, if any.
     pub fn pico_hdmi_rs_dispatch_dma_irq_0();

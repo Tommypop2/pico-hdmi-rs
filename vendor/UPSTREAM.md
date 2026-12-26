@@ -5,9 +5,9 @@
 
 | | |
 |---|---|
-| commit | `f143f8453c440670cb6b18a9d857d94abf71d734` |
-| date | 2026-08-06 |
-| subject | `scanout: centre the 720p scanline beam on the source line` |
+| commit | `d7e29514d5edfc1c0131a47731f6d724f541c79e` |
+| date | 2026-10-22 |
+| subject | `Support wider custom 240p runtime modes` |
 | licence | Unlicense (`pico_hdmi/LICENSE`) |
 
 Vendored rather than submoduled so that `cargo build` needs nothing but a C

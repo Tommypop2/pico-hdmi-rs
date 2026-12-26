@@ -1,4 +1,4 @@
-﻿#![no_std]
+#![no_std]
 #![warn(missing_docs)]
 #![doc = include_str!("../README.md")]
 
@@ -12,7 +12,7 @@ mod framebuffer;
 mod pinout;
 mod scanout;
 
-pub use framebuffer::{Framebuffer, StaticFramebuffer};
+pub use framebuffer::{Framebuffer, StaticFramebuffer, StaticFramebufferPair};
 pub use pinout::{HstxPair, HstxPinout};
 pub use scanout::Scanout;
 
@@ -21,6 +21,30 @@ include!(concat!(env!("OUT_DIR"), "/mode_consts.rs"));
 /// DMA channels pico_hdmi claims for the HSTX command/pixel chain. An
 /// application must not hand these to `rp235x_hal::dma`.
 pub const DMA_CHANNELS_USED: [u8; 2] = [0, 1];
+
+/// Force core 1 into reset. **Call this first in `main`, before anything else.**
+///
+/// A debugger's "reset" resets core 0 only. Core 1 keeps executing the *previous*
+/// firmware - and since this crate parks core 1 in a scanout loop that never
+/// returns, that is exactly what it will be doing. Core 0 then restarts and
+/// re-initialises `.bss` and `.data` underneath it, so core 1 runs off
+/// into garbage and scribbles over RAM. The usual symptom is a baffling panic or
+/// hard fault on core 0 long before it ever launches core 1 - for instance
+/// defmt's "logger taken reentrantly", because its state got trampled.
+///
+/// Harmless on a cold boot, where core 1 is already held in reset.
+///
+/// ```ignore
+/// let mut pac = pac::Peripherals::take().unwrap();
+/// pico_hdmi_rs::force_core1_off(&mut pac.PSM);   // before the first log
+/// ```
+pub fn force_core1_off(psm: &mut pac::PSM) {
+    psm.frce_off().modify(|_, w| w.proc1().set_bit());
+    while !psm.frce_off().read().proc1().bit_is_set() {
+        core::hint::spin_loop();
+    }
+    psm.frce_off().modify(|_, w| w.proc1().clear_bit());
+}
 
 /// Everything that can go wrong bringing scanout up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,8 +112,7 @@ pub struct Config {
     /// GPIO assignment for the four HSTX pairs.
     pub pinout: HstxPinout,
     /// Send no HDMI data islands at all. Defaults to `true`: this crate
-    /// provides no audio source, and plain DVI signalling is what fussy sinks
-    /// lock onto most reliably. Clear it if you intend to feed
+    /// provides no audio source. Clear it if you intend to feed
     /// [`ffi::hstx_di_queue_init`] and friends yourself.
     pub dvi_mode: bool,
     /// Audio sample rate to advertise, when `dvi_mode` is false.
@@ -97,9 +120,22 @@ pub struct Config {
     /// Proceed even if `sys_clock_hz` disagrees with [`REQUIRED_SYS_CLOCK_HZ`].
     /// The picture will be off-spec; some sinks tolerate it.
     pub allow_clock_mismatch: bool,
-    /// Never choose [`Scanout::Direct`], even when it is available. Useful when
-    /// comparing the two paths, or if a sink dislikes hardware pixel doubling.
-    pub force_blit: bool,
+    /// Opt in to the zero-copy [`Scanout::DirectPixelDoubled`] path, where the DMA reads
+    /// framebuffer rows directly and the HSTX expander doubles each pixel, so
+    /// the scanline interrupt does no per-line copying.
+    ///
+    /// Only affects half-width framebuffers.
+    /// A full-width framebuffer gets [`Scanout::Direct`] automatically, since
+    /// that needs no special hardware behaviour and is verified working.
+    ///
+    /// Off by default, and deliberately so: it relies on upstream's native-pixel
+    /// mode, where the active-data DMA issues 16-bit transfers that the hardware
+    /// is expected to replicate into pixel pairs. On an Adafruit Feather RP2350
+    /// that produced no picture; the cause has not been established.
+    ///
+    /// Requires the `precomposed` feature, DVI mode, and a framebuffer exactly
+    /// half the active width; otherwise it is ignored.
+    pub zero_copy: bool,
 }
 
 impl Config {
@@ -111,13 +147,27 @@ impl Config {
             dvi_mode: true,
             audio_sample_rate: None,
             allow_clock_mismatch: false,
-            force_blit: false,
+            zero_copy: false,
         }
     }
 
     /// Set the HSTX pin assignment, e.g. [`HstxPinout::feather_rp2350`].
     pub const fn with_pinout(mut self, pinout: HstxPinout) -> Self {
         self.pinout = pinout;
+        self
+    }
+
+    /// Choose DVI signalling (`true`, the default) or HDMI signalling
+    /// (`false`).
+    ///
+    /// HDMI mode transmits data islands, including the AVI InfoFrame that
+    /// declares the format's CEA VIC - VIC 1 for 640x480p60.
+    ///
+    /// With HDMI mode on and no audio queued, silence is transmitted, and the
+    /// zero-copy [`Scanout::Direct`] path becomes unavailable because active
+    /// lines then have to be composed per line.
+    pub const fn dvi_mode(mut self, dvi: bool) -> Self {
+        self.dvi_mode = dvi;
         self
     }
 
@@ -139,9 +189,9 @@ impl Config {
         self
     }
 
-    /// See [`Config::force_blit`].
-    pub const fn force_blit(mut self, force: bool) -> Self {
-        self.force_blit = force;
+    /// See [`Config::zero_copy`]. Experimental; verify the frame rate.
+    pub const fn zero_copy(mut self, enable: bool) -> Self {
+        self.zero_copy = enable;
         self
     }
 }
@@ -180,9 +230,15 @@ static INITIALIZED: AtomicBool = AtomicBool::new(false);
 ///
 /// Returns the core-0 [`Framebuffer`] handle and the [`VideoCore1`] token.
 ///
-/// HSTX is released from reset here, which is why `resets` is required; the
-/// crate touches no other peripheral that `rp235x-hal` manages, apart from
-/// GPIO 12-19 and DMA channels [`DMA_CHANNELS_USED`].
+/// HSTX, DMA, BUSCTRL and the GPIO banks are released from reset here - which
+/// is why `resets` is required. Every RP2350 block powers up held in reset, and
+/// unlike the pico-sdk runtime, `rp235x-hal` only releases the ones whose
+/// drivers you construct; touching a block still in reset is a bus fault.
+/// Blocks already up are left alone.
+///
+/// Because of that, call `DMA::split()` *before* `init` if the application also
+/// wants hal DMA channels: `split` resets the whole DMA block, which would wipe
+/// pico_hdmi's channels [`DMA_CHANNELS_USED`].
 ///
 /// ```ignore
 /// static FB: StaticFramebuffer<{ 320 * 240 }> = StaticFramebuffer::new();
@@ -203,26 +259,91 @@ pub fn init(
     width: u16,
     height: u16,
 ) -> Result<(Framebuffer, VideoCore1), Error> {
+    init_inner(config, resets, framebuffer, None, width, height)
+}
+
+/// Bring up scanout with two framebuffers, so nothing ever tears.
+///
+/// Core 0 draws into the back buffer while core 1 scans out the front one;
+/// [`Framebuffer::swap`] exchanges them, which the vsync interrupt applies
+/// between frames. `swap` also blocks until the exchange happens, pacing the
+/// render loop to the refresh rate.
+///
+/// Both slices must be the same size and satisfy everything [`init`] requires.
+/// Two buffers cost twice the RAM: 300 KiB for a 320x240 pair, out of 520 KiB.
+///
+/// ```ignore
+/// static FB: StaticFramebufferPair<{ 320 * 240 }> = StaticFramebufferPair::new();
+/// let (front, back) = FB.take().unwrap();
+///
+/// let (mut fb, video) = pico_hdmi_rs::init_double_buffered(
+///     Config::new(clocks.system_clock.freq().to_Hz())
+///         .with_pinout(HstxPinout::feather_rp2350()),
+///     &mut pac.RESETS,
+///     front,
+///     back,
+///     320,
+///     240,
+/// )?;
+/// // ... launch core 1 ...
+/// loop {
+///     fb.clear(0x0010);
+///     fb.fill_rect(x, y, 32, 32, 0xffe0);
+///     fb.swap(); // shows this frame, blocks until it is live
+/// }
+/// ```
+pub fn init_double_buffered(
+    config: Config,
+    resets: &mut pac::RESETS,
+    front: &'static mut [u16],
+    back: &'static mut [u16],
+    width: u16,
+    height: u16,
+) -> Result<(Framebuffer, VideoCore1), Error> {
+    init_inner(config, resets, front, Some(back), width, height)
+}
+
+fn init_inner(
+    config: Config,
+    resets: &mut pac::RESETS,
+    framebuffer: &'static mut [u16],
+    back: Option<&'static mut [u16]>,
+    width: u16,
+    height: u16,
+) -> Result<(Framebuffer, VideoCore1), Error> {
     // Validate before claiming the one-shot flag, so a caller that fixes a bad
     // framebuffer or clock and calls again gets a real attempt rather than
     // `AlreadyInitialized`.
     let scanout = validate(&config, framebuffer, width, height)?;
+    if let Some(back) = back.as_deref() {
+        // The back buffer has to satisfy everything the front one does, since
+        // they exchange roles on every swap.
+        validate(&config, back, width, height)?;
+    }
 
     if INITIALIZED.swap(true, Ordering::AcqRel) {
         return Err(Error::AlreadyInitialized);
     }
 
-    let fb_ptr = framebuffer.as_mut_ptr();
+    // Front buffer: what core 1 starts scanning out. Back buffer, when present:
+    // what core 0 draws into first.
+    let front_ptr = framebuffer.as_mut_ptr();
+    let double_buffered = back.is_some();
+    let fb_ptr = match back {
+        Some(back) => back.as_mut_ptr(),
+        None => front_ptr,
+    };
 
-    // RESETS is only borrowed to prove nobody else is mid-reconfiguration; the
-    // HSTX bit belongs to no rp235x-hal driver, so poke it directly.
+    // Borrowed to prove no hal driver is mid-reconfiguration; the individual
+    // bits belong to no rp235x-hal driver we can go through, so the shim pokes
+    // RESETS directly.
     let _ = resets;
 
     // SAFETY: single-threaded here - core 1 is not running yet - and the order
     // below is the one upstream's examples use: clocks known, queue ready,
     // mode/pins chosen, then init, then callbacks.
     unsafe {
-        ffi::pico_hdmi_rs_unreset_hstx();
+        ffi::pico_hdmi_rs_unreset_blocks();
         ffi::pico_hdmi_rs_set_clock_hz(ffi::clock_num::CLK_SYS, config.sys_clock_hz);
 
         ffi::hstx_di_queue_init();
@@ -241,10 +362,23 @@ pub fn init(
             ffi::pico_hdmi_set_audio_sample_rate(rate);
         }
 
-        scanout::publish(fb_ptr, u32::from(width), scanout.scale_x(), scanout.scale_y());
+        scanout::publish(
+            front_ptr,
+            u32::from(width),
+            scanout.scale_x(),
+            scanout.scale_y(),
+        );
 
         match scanout {
             Scanout::Direct { .. } => {
+                // Rows are already the exact packed-pixel payload, so the DMA
+                // reads them as-is with 32-bit transfers.
+                ffi::video_output_set_scanline_pointer_callback(Some(scanout::scanline_pointer_cb));
+            }
+            Scanout::DirectPixelDoubled { .. } => {
+                // Only exists in `precomposed` builds, the only ones where
+                // `validate` chooses this mode.
+                #[cfg(feature = "precomposed")]
                 ffi::video_output_set_native_pixel_mode(true);
                 ffi::video_output_set_scanline_pointer_callback(Some(scanout::scanline_pointer_cb));
             }
@@ -252,10 +386,13 @@ pub fn init(
                 ffi::video_output_set_scanline_callback(Some(scanout::scanline_fill_cb));
             }
         }
+
+        // Performs the buffer exchange where no active line is mid-fetch.
+        ffi::video_output_set_vsync_callback(Some(scanout::vsync_cb));
     }
 
     Ok((
-        Framebuffer::new(fb_ptr, width, height, scanout),
+        Framebuffer::new(fb_ptr, width, height, scanout, double_buffered),
         VideoCore1 { _private: () },
     ))
 }
@@ -312,15 +449,23 @@ fn validate(
         return Err(Error::UnsupportedScale { scale_x });
     }
 
-    // The zero-copy path needs hardware pixel doubling (`precomposed`), no
-    // per-line island composition (DVI mode), and a framebuffer exactly half
-    // the active width so that one 16-bit read yields one displayed pair.
-    let direct = PRECOMPOSED && config.dvi_mode && !config.force_blit && scale_x == 2;
-    Ok(if direct {
-        Scanout::Direct { scale_y }
-    } else {
-        Scanout::Blit { scale_x, scale_y }
-    })
+    // A full-width framebuffer skips per-line work entirely: the row is already
+    // the payload the DMA wants, so the interrupt just returns its address and
+    // cannot overrun its deadline. Verified working on an Adafruit Feather
+    // RP2350, and preferred whenever the geometry allows it.
+    if scale_x == 1 {
+        return Ok(Scanout::Direct { scale_y });
+    }
+
+    // Half-width framebuffers can still avoid the copy, but only via hardware
+    // pixel doubling: `precomposed`, DVI mode, and 16-bit active-data
+    // transfers. Opt-in, because that replication is unverified - see
+    // `Config::zero_copy`.
+    if config.zero_copy && PRECOMPOSED && config.dvi_mode && scale_x == 2 {
+        return Ok(Scanout::DirectPixelDoubled { scale_y });
+    }
+
+    Ok(Scanout::Blit { scale_x, scale_y })
 }
 
 /// DMA interrupt for the scanline chain.

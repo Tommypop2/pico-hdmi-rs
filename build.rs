@@ -1,4 +1,4 @@
-﻿//! Compiles the vendored `pico_hdmi` C library plus the small pico-sdk shim.
+//! Compiles the vendored `pico_hdmi` C library plus the small pico-sdk shim.
 //!
 //! Requirements:
 //!   * `PICO_SDK_PATH` pointing at a pico-sdk checkout (>= 2.0), for headers only.

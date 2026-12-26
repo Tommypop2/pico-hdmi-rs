@@ -5,6 +5,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi;
+use crate::scanout;
 use crate::scanout::Scanout;
 
 /// Core-0 handle to the framebuffer and to scanout status.
@@ -17,29 +18,95 @@ use crate::scanout::Scanout;
 ///
 /// # Tearing
 ///
-/// There is one framebuffer, not two. Core 1 may be reading a row while core 0
-/// writes it, so a write that lands mid-frame can be shown partly on this frame
-/// and partly on the next. Use [`Framebuffer::wait_for_vsync`] to start each
-/// update at the top of vertical blanking, or draw only to areas the beam has
-/// already passed. This is a visual artefact, never a memory-safety problem:
-/// the scanout side only reads.
+/// With [`crate::init_double_buffered`] there is nothing to worry about: you
+/// draw into a buffer nobody is scanning out, and [`Framebuffer::swap`] hands it
+/// over between frames.
+///
+/// With single-buffered [`crate::init`], core 1 may be reading a row while core
+/// 0 writes it, so an update that lands mid-frame shows partly on this frame and
+/// partly on the next. [`Framebuffer::wait_for_vsync`] narrows the window by
+/// starting each update at the top of vertical blanking. Either way this is only
+/// a visual artefact, never a memory-safety problem: the scanout side only reads.
 pub struct Framebuffer {
+    /// The buffer core 0 draws into. Single-buffered: also the one being
+    /// scanned out. Double-buffered: the back buffer, exchanged by `swap`.
     ptr: *mut u16,
     width: u16,
     height: u16,
     scanout: Scanout,
+    double_buffered: bool,
     _not_send: PhantomData<*mut u16>,
 }
 
 impl Framebuffer {
-    pub(crate) fn new(ptr: *mut u16, width: u16, height: u16, scanout: Scanout) -> Self {
+    pub(crate) fn new(
+        ptr: *mut u16,
+        width: u16,
+        height: u16,
+        scanout: Scanout,
+        double_buffered: bool,
+    ) -> Self {
         Self {
             ptr,
             width,
             height,
             scanout,
+            double_buffered,
             _not_send: PhantomData,
         }
+    }
+
+    /// True if [`crate::init_double_buffered`] set this up with two buffers.
+    #[inline]
+    pub const fn is_double_buffered(&self) -> bool {
+        self.double_buffered
+    }
+
+    /// Show what you have drawn, and take the other buffer to draw the next
+    /// frame into.
+    ///
+    /// The exchange itself is done by the vsync interrupt at the start of
+    /// vertical sync, so a frame is never shown half-updated. This call blocks
+    /// until that has happened, which also paces the caller to the refresh rate
+    /// - so a render loop needs no [`Framebuffer::wait_for_vsync`] of its own.
+    ///
+    /// Single-buffered, this does nothing and returns `false`: there is no
+    /// second buffer to exchange. It also returns `false` if scanout is not
+    /// running yet (core 1 not launched), having swapped immediately, so it can
+    /// never hang.
+    ///
+    /// The buffer you get back holds the frame from *two* frames ago, not the
+    /// one just shown. Redraw everything, or keep both buffers in step yourself.
+    pub fn swap(&mut self) -> bool {
+        if !self.double_buffered {
+            return false;
+        }
+
+        // Whatever is on screen now becomes ours once the interrupt takes our
+        // buffer. Read it before asking, so we cannot observe our own flip.
+        let incoming = scanout::front();
+        let before = scanout::flip_count();
+        scanout::request_flip(self.ptr);
+
+        // SAFETY: reads a flag the shim sets when core 1 installed the handler.
+        if !unsafe { ffi::pico_hdmi_rs_dma_irq_0_installed() } {
+            // Nothing is scanning out, so nothing can race: do it ourselves.
+            scanout::flip_now();
+            self.ptr = incoming;
+            return false;
+        }
+
+        while scanout::flip_count() == before {
+            core::hint::spin_loop();
+        }
+        self.ptr = incoming;
+        true
+    }
+
+    /// Number of buffer exchanges completed since [`crate::init`].
+    #[inline]
+    pub fn flip_count(&self) -> u32 {
+        scanout::flip_count()
     }
 
     /// Framebuffer width in pixels.
@@ -263,6 +330,57 @@ impl<const N: usize> StaticFramebuffer<N> {
 }
 
 impl<const N: usize> Default for StaticFramebuffer<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Storage for a double-buffered pair, handed out exactly once.
+///
+/// `N` is the pixel count of *one* buffer, so this occupies `4 * N` bytes in
+/// total. At 320x240 that is 300 KiB of the RP2350's 520 KiB - check it still
+/// fits alongside pico_hdmi's command lists and your own data.
+///
+/// ```ignore
+/// static FB: StaticFramebufferPair<{ 320 * 240 }> = StaticFramebufferPair::new();
+/// let (front, back) = FB.take().unwrap();
+/// ```
+#[repr(C, align(4))]
+pub struct StaticFramebufferPair<const N: usize> {
+    // Ahead of the flag, so both buffers keep the struct's 4-byte alignment.
+    buffers: UnsafeCell<[[u16; N]; 2]>,
+    taken: AtomicBool,
+}
+
+// SAFETY: `take()` hands out the interior exactly once, enforced by `taken`.
+unsafe impl<const N: usize> Sync for StaticFramebufferPair<N> {}
+
+impl<const N: usize> StaticFramebufferPair<N> {
+    /// Zeroed (black) storage for both buffers.
+    pub const fn new() -> Self {
+        Self {
+            buffers: UnsafeCell::new([[0; N]; 2]),
+            taken: AtomicBool::new(false),
+        }
+    }
+
+    /// Take both buffers. Returns `None` on every call after the first.
+    // Handing `&mut`s out of a `&self` is the point; `taken` makes the
+    // exclusivity real, and the two slices are disjoint halves.
+    #[allow(clippy::mut_from_ref)]
+    pub fn take(&'static self) -> Option<(&'static mut [u16], &'static mut [u16])> {
+        if self.taken.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: first and only caller. `split_at_mut` proves the two halves
+        // do not overlap, and each is exactly one buffer.
+        let both = unsafe { &mut *self.buffers.get() };
+        let (a, b) = both.split_at_mut(1);
+        Some((&mut a[0][..], &mut b[0][..]))
+    }
+}
+
+impl<const N: usize> Default for StaticFramebufferPair<N> {
     fn default() -> Self {
         Self::new()
     }
