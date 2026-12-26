@@ -29,6 +29,7 @@ use rp235x_hal::hstx::{
 use rp235x_hal::typelevel::OptionTSome;
 use rp235x_hal::{self as hal, pac};
 
+use crate::Config;
 use crate::mode::{REQUIRED_SYS_CLOCK_HZ, TIMING, V_TOTAL};
 use crate::pinout::HstxPinout;
 use crate::scanout::{self, LINE_WORDS};
@@ -155,7 +156,7 @@ pub struct HstxPeripherals {
 /// Set up everything except DMA, leaving HSTX off. Runs on core 0.
 pub(crate) fn configure(
     hardware: HstxPeripherals,
-    pinout: &HstxPinout,
+    config: &Config,
     resets: &mut pac::RESETS,
 ) -> Configured {
     // Harmless if already released.
@@ -197,9 +198,15 @@ pub(crate) fn configure(
     hstx.configure_expand_shifter(16, 2, 0, 1);
     // RGB565: blue on lane 0, green on 1, red on 2. Rotations put each top bit at
     // bit 7.
-    hstx.configure_tmds(29, 4, 3, 5, 8, 4);
+    if config.full_range {
+        // Use all eight bits: the low ones are the neighbouring colour's top bits.
+        hstx.configure_tmds(29, 7, 3, 7, 8, 7);
+    } else {
+        hstx.configure_tmds(29, 4, 3, 5, 8, 4);
+    }
     hstx.enable_expander();
 
+    let pinout = &config.pinout;
     hstx.configure_bit0(signal(pinout, 12));
     hstx.configure_bit1(signal(pinout, 13));
     hstx.configure_bit2(signal(pinout, 14));

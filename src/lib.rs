@@ -50,6 +50,7 @@ pub struct Config {
     pinout: HstxPinout,
     allow_clock_mismatch: bool,
     zero_copy: bool,
+    full_range: bool,
 }
 
 impl Config {
@@ -62,6 +63,7 @@ impl Config {
             pinout: HstxPinout::pico_sdk_default(),
             allow_clock_mismatch: false,
             zero_copy: false,
+            full_range: false,
         }
     }
 
@@ -80,6 +82,16 @@ impl Config {
     /// Use [`Scanout::DirectPixelDoubled`] when the horizontal scale is 2.
     pub const fn zero_copy(mut self, enable: bool) -> Self {
         self.zero_copy = enable;
+        self
+    }
+
+    /// Send white as `FFFFFF`, not `F8FCF8`. Costs no memory or CPU time.
+    ///
+    /// Each colour's missing low bits are copied from its neighbour in the
+    /// RGB565 pixel. Greys come out exact; other colours can be off by up to 7 in
+    /// 255.
+    pub const fn full_range(mut self, enable: bool) -> Self {
+        self.full_range = enable;
         self
     }
 }
@@ -157,7 +169,7 @@ fn init_inner<const W: usize, const H: usize>(
         2 if config.zero_copy => Scanout::DirectPixelDoubled { scale_y },
         _ => Scanout::Blit { scale_x, scale_y },
     };
-    let hstx = hstx::configure(hardware, &config.pinout, resets);
+    let hstx = hstx::configure(hardware, &config, resets);
     scanout::publish(front, W as u32, scanout);
 
     let framebuffer = Framebuffer::new(
