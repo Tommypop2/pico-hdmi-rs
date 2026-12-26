@@ -47,6 +47,10 @@ name = "square_box"
 required-features = ["examples"]
 
 [[example]]
+name = "scanout_test"
+required-features = ["examples"]
+
+[[example]]
 name = "rendy3d_cube"
 required-features = ["examples"]
 
