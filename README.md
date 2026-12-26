@@ -69,6 +69,12 @@ Pick one video mode; set `default-features = false` for any but the default.
 - Core 1, GPIO 12-19, `clk_hstx`, `DMA_IRQ_0`
 - DMA channels 0 and 1. Call `DMA::split()` before `init`, as it resets all channels.
 
+## Showcase
+
+### Displaying a spinning cube - rendered using [Rendy3D](https://github.com/Tommypop2/Rendy3D)
+
+[https://github.com/user-attachments/assets/](https://github.com/user-attachments/assets/5cef4c5c-813e-45da-a100-8bff444dc41f)
+
 ## Licence
 
 MIT. Ported from [`pico_hdmi`](https://github.com/fliperama86/pico_hdmi) (Unlicense); the
