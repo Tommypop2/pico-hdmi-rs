@@ -2,7 +2,7 @@
 
 This repo is my first experiment with using agents to write RP2350 firmware to see what interesting limitations present themselves that aren't present in agentic development normally.
 
-I have tested all the non-720p modes and they seem to work properly on my display (Dell SE2426HG). However, all of this code is agent-written/agent-ported so should be treated as such. Don't expect perfection.
+I have tested all the non-720p modes and they seem to work properly on my display (Dell SE2426HG). However, all of this code is agent-written/agent-ported so should be treated as such. Don't trust that it will work consistently for anything critical!
 
 The original version of this crate wrapped the excellent [`pico_hdmi`](https://github.com/fliperama86/pico_hdmi) and the current version contains substantial portions that are ported from it. As such, this project would not be possible without [`pico_hdmi`](https://github.com/fliperama86/pico_hdmi).
 
