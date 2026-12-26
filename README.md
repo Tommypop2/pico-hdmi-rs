@@ -57,8 +57,9 @@ Pick one video mode; set `default-features = false` for any but the default.
 | + `mode-720p-rb`         | 1280x720p60, reduced blanking | 320 MHz   |
 
 > **720p is not recommended.** It runs the RP2350 at over twice its rated 150 MHz. The only 720p
-> mode tested, `mode-720p-rb`, crashed at the stock 1.10 V. Raising the core voltage may help, but
-> above 1.21 V, the chip's absolute maximum, it can cause permanent damage. Use at your own risk.
+> mode tested, `mode-720p-rb`, crashed. The cause is unconfirmed, but upstream found that flash
+> reads fail at 372 MHz, and runs its 720p examples from RAM. It also raises the core voltage: above
+> 1.21 V, the chip's absolute maximum, that can cause permanent damage. Use at your own risk.
 
 - `embedded-graphics` - `DrawTarget` for `Framebuffer`
 - `defmt` - `Format` for `Error`

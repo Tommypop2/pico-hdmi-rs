@@ -28,8 +28,9 @@ const fn pll(vco_mhz: u32, post_div1: u8, post_div2: u8) -> PLLConfig {
 
 /// True if this mode overclocks the chip past its rated 150 MHz: all 720p modes.
 ///
-/// `mode-720p-rb` crashed in testing at the stock 1.10 V, and this crate does not
-/// raise the voltage. Above 1.21 V, the chip may be permanently damaged.
+/// `mode-720p-rb` crashed in testing, perhaps because flash reads fail at this
+/// speed. This crate does not raise the core voltage. Above 1.21 V, the chip may
+/// be permanently damaged.
 pub const NEEDS_OVERVOLT: bool = REQUIRED_SYS_CLOCK_HZ > 150_000_000;
 
 /// `rp235x_hal::clocks::init_clocks_and_plls`, with `clk_sys` set for the
