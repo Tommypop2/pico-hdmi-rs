@@ -64,8 +64,9 @@ fn main() -> ! {
         sio.gpio_bank0,
         &mut pac.RESETS,
     );
-    let config =
-        Config::new(clocks.system_clock.freq().to_Hz()).with_pinout(HstxPinout::feather_rp2350());
+    let config = Config::new(clocks.system_clock.freq().to_Hz())
+        .with_pinout(HstxPinout::feather_rp2350())
+        .full_range(true);
     let hstx = HstxPeripherals {
         ctrl: pac.HSTX_CTRL,
         fifo: pac.HSTX_FIFO,
