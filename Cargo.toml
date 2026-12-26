@@ -7,6 +7,11 @@ description = "DVI output over HDMI from the RP2350's HSTX peripheral, with a co
 categories = ["embedded", "no-std", "hardware-support"]
 keywords = ["rp2350", "hdmi", "hstx", "dvi", "framebuffer"]
 
+[lib]
+# Unit tests need the `test` crate, which the RP2350 lacks.
+test = false
+bench = false
+
 [dependencies]
 cortex-m = "0.7"
 rp235x-hal = { version = "0.4", features = ["critical-section-impl"] }
