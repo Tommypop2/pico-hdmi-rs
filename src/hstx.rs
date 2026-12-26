@@ -14,6 +14,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use cortex_m::peripheral::NVIC;
+use cortex_m::peripheral::scb::SystemHandler;
+use cortex_m::peripheral::syst::SystClkSource;
 use rp235x_hal::dma::WriteTarget;
 use rp235x_hal::gpio::bank0::{Gpio12, Gpio13, Gpio14, Gpio15, Gpio16, Gpio17, Gpio18, Gpio19};
 use rp235x_hal::gpio::{
@@ -27,7 +29,7 @@ use rp235x_hal::hstx::{
 use rp235x_hal::typelevel::OptionTSome;
 use rp235x_hal::{self as hal, pac};
 
-use crate::mode::{TIMING, V_TOTAL};
+use crate::mode::{REQUIRED_SYS_CLOCK_HZ, TIMING, V_TOTAL};
 use crate::pinout::HstxPinout;
 use crate::scanout::{self, LINE_WORDS};
 
@@ -92,6 +94,8 @@ static CH1_NEXT: AtomicBool = AtomicBool::new(false);
 
 static FRAME_COUNT: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The interrupt has run since [`restart_if_stalled`] last checked.
+static ALIVE: AtomicBool = AtomicBool::new(false);
 
 /// Vertical syncs since scanout started.
 pub(crate) fn frame_count() -> u32 {
@@ -240,42 +244,99 @@ fn signal(pinout: &HstxPinout, gpio: u8) -> HstxBitConfig {
     }
 }
 
-/// Start scanout. Runs on core 1, which then takes the interrupt.
+/// Start scanout. Runs on core 1, which then takes the interrupts.
 pub(crate) fn start(hstx: Configured) {
     // The hal cannot reload a channel per transfer, so use the registers.
     // SAFETY: these are reserved for this crate.
     let (dma, busctrl) = unsafe { (pac::DMA::steal(), pac::BUSCTRL::steal()) };
     let (fifo, _) = hstx.enable().tx_address_count();
-
     for ch in 0..2 {
-        let channel = dma.ch(ch);
-        channel.ch_write_addr().write(|w| unsafe { w.bits(fifo) });
-        load(channel, &BLANK_LINE);
-        // This alias does not trigger the channel.
-        channel
-            .ch_al1_ctrl()
-            .write(|w| unsafe { w.bits(dma_ctrl(ch, SIZE_32)) });
+        dma.ch(ch)
+            .ch_write_addr()
+            .write(|w| unsafe { w.bits(fifo) });
     }
-    dma.ints0().write(|w| unsafe { w.bits(0b11) });
     dma.inte0()
-        .modify(|r, w| unsafe { w.bits(r.bits() | 0b11) });
-
-    // SAFETY: DMA_IRQ_0 is reserved for this crate, and its state is ready.
-    unsafe {
-        cortex_m::Peripherals::steal()
-            .NVIC
-            .set_priority(pac::Interrupt::DMA_IRQ_0, 0);
-        NVIC::unmask(pac::Interrupt::DMA_IRQ_0);
-    }
-
+        .modify(|r, w| unsafe { w.bits(r.bits() | CHANNELS) });
     busctrl
         .bus_priority()
         .write(|w| w.dma_r().set_bit().dma_w().set_bit());
 
+    // SAFETY: core 1's interrupts and SysTick are reserved for this crate.
+    let mut core = unsafe { cortex_m::Peripherals::steal() };
+    unsafe {
+        core.NVIC.set_priority(pac::Interrupt::DMA_IRQ_0, 0);
+        core.SCB.set_priority(SystemHandler::SysTick, 0xff);
+    }
+    restart(&dma);
     RUNNING.store(true, Ordering::Release);
+
+    // Check for stalls every 10 ms.
+    core.SYST.set_clock_source(SystClkSource::Core);
+    core.SYST.set_reload(REQUIRED_SYS_CLOCK_HZ / 100);
+    core.SYST.clear_current();
+    core.SYST.enable_interrupt();
+    core.SYST.enable_counter();
+}
+
+/// SysTick handler on core 1: restart scanout if the scanline interrupt has
+/// stopped.
+///
+/// A debugger causes this. While it halts core 1, DMA runs on past the end of
+/// RAM and stops with a bus error.
+#[unsafe(link_section = ".data.pico_hdmi_rs_scanout")]
+pub(crate) extern "C" fn restart_if_stalled() {
+    if !ALIVE.swap(false, Ordering::Relaxed) {
+        // SAFETY: channels 0 and 1 are reserved for this crate.
+        let dma = unsafe { pac::DMA::steal() };
+        restart(&dma);
+    }
+}
+
+/// Start sending from the first line, whatever state the hardware is in.
+#[inline(never)]
+#[unsafe(link_section = ".data.pico_hdmi_rs_scanout")]
+fn restart(dma: &pac::DMA) {
+    NVIC::mask(pac::Interrupt::DMA_IRQ_0);
+
+    // Stop DMA. Unchain and disable first, or an abort can start the other
+    // channel (erratum RP2350-E5).
+    for ch in 0..2 {
+        let chain_to_self = (ch as u32) << 13;
+        dma.ch(ch)
+            .ch_al1_ctrl()
+            .write(|w| unsafe { w.bits(chain_to_self) });
+    }
+    dma.chan_abort().write(|w| unsafe { w.bits(CHANNELS) });
+    while dma.chan_abort().read().bits() & CHANNELS != 0 {}
+
+    // Switching HSTX off empties its FIFO.
+    // SAFETY: HSTX is reserved for this crate.
+    let hstx = unsafe { pac::HSTX_CTRL::steal() };
+    hstx.csr().modify(|_, w| w.en().clear_bit());
+
+    LINE.store(0, Ordering::Relaxed);
+    PIXELS.store(ptr::null_mut(), Ordering::Relaxed);
+    CH1_NEXT.store(false, Ordering::Relaxed);
+    for ch in 0..2 {
+        load(dma.ch(ch), &BLANK_LINE);
+        // This alias does not trigger the channel.
+        dma.ch(ch)
+            .ch_al1_ctrl()
+            .write(|w| unsafe { w.bits(dma_ctrl(ch, SIZE_32) | CLEAR_ERRORS) });
+    }
+    dma.ints0().write(|w| unsafe { w.bits(CHANNELS) });
+    NVIC::unpend(pac::Interrupt::DMA_IRQ_0);
+    // SAFETY: the interrupt's state is ready.
+    unsafe { NVIC::unmask(pac::Interrupt::DMA_IRQ_0) };
+
+    hstx.csr().modify(|_, w| w.en().set_bit());
     dma.multi_chan_trigger().write(|w| unsafe { w.bits(0b01) });
 }
 
+/// Bit mask of the DMA channels used.
+const CHANNELS: u32 = 0b11;
+/// Clears a channel's read and write error flags when written to CTRL.
+const CLEAR_ERRORS: u32 = 0b11 << 29;
 const SIZE_16: u32 = 1;
 const SIZE_32: u32 = 2;
 
@@ -317,6 +378,8 @@ pub unsafe extern "C" fn DMA_IRQ_0() {
     CH1_NEXT.store(ch == 0, Ordering::Relaxed);
     let channel = dma.ch(ch);
     dma.ints0().write(|w| unsafe { w.bits(1 << ch) });
+
+    ALIVE.store(true, Ordering::Relaxed);
 
     let line = LINE.load(Ordering::Relaxed);
     let pixels = PIXELS.load(Ordering::Relaxed);

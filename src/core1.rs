@@ -29,8 +29,11 @@ unsafe impl Sync for VectorTable {}
 
 static VECTORS: VectorTable = VectorTable(UnsafeCell::new([0; VECTOR_COUNT]));
 
-/// Move this core's vector table to RAM.
-pub(crate) fn use_ram_vectors() {
+/// Position of the SysTick handler in the table.
+const SYSTICK: usize = 15;
+
+/// Move this core's vector table to RAM, with its own SysTick handler.
+pub(crate) fn use_ram_vectors(systick: extern "C" fn()) {
     let table = VECTORS.0.get().cast::<u32>();
     // SAFETY: VTOR points to a full table, and the copy matches it before use.
     unsafe {
@@ -39,6 +42,7 @@ pub(crate) fn use_ram_vectors() {
         for i in 0..VECTOR_COUNT {
             table.add(i).write_volatile(current.add(i).read_volatile());
         }
+        table.add(SYSTICK).write_volatile(systick as usize as u32);
         cortex_m::asm::dsb();
         scb.vtor.write(table as u32);
         cortex_m::asm::dsb();

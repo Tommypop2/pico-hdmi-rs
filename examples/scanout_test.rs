@@ -16,7 +16,7 @@
 //! probe-rs reset --chip RP235x --protocol swd
 //! ```
 //!
-//! Using the probe while the picture is up stops scanout until the next reset.
+//! Using the probe while the test runs interrupts scanout, which can fail it.
 
 #![no_std]
 #![no_main]

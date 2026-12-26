@@ -42,7 +42,7 @@ cargo build --release --example square_box --features examples
 Building them needs [Rendy3D](https://github.com/Tommypop2/Rendy3D) at `../software-renderer`.
 
 - Use `opt-level = 2` or higher, even in dev builds, or scanout may miss its deadlines.
-- Attaching or detaching `probe-rs` stops scanout until the next reset.
+- Attaching or detaching `probe-rs` briefly interrupts the picture.
 
 ## Features
 

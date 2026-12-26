@@ -92,7 +92,7 @@ pub struct VideoCore1 {
 impl VideoCore1 {
     /// Run scanout for ever. Core 1 can do nothing else.
     pub fn run(self) -> ! {
-        core1::use_ram_vectors();
+        core1::use_ram_vectors(hstx::restart_if_stalled);
         hstx::start(self.hstx);
         core1::idle()
     }
