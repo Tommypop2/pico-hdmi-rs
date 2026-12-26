@@ -33,6 +33,7 @@ Complete programs, for the Adafruit Feather RP2350:
 - [`square_box`](examples/square_box.rs) - a static picture; start here
 - [`feather_bouncing_box`](examples/feather_bouncing_box.rs) - animation
 - [`rendy3d_cube`](examples/rendy3d_cube.rs) - double buffering, to prevent tearing
+- [`rendy3d_textured`](examples/rendy3d_textured/main.rs) - a textured low-poly model with a depth buffer
 - [`scanout_test`](examples/scanout_test.rs) - hardware test, reporting on the LED
 
 ```text

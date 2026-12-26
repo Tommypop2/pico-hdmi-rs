@@ -195,7 +195,7 @@ fn draw_cube(pixels: &mut [u16], frame: u32) {
         * Matrix4::rotation_y(cycle * 2.0)
         * Matrix4::rotation_x(cycle)
         * Matrix4::scale(0.6);
-    let transform = Matrix4::new_perspective(1.0, 1.0, 20.0, 0.1)
+    let transform = Matrix4::<f64>::new_perspective(1.0, 1.0, 20.0, 0.1)
         * Matrix4::scale_x(FB_HEIGHT as f64 / FB_WIDTH as f64)
         * model;
 
