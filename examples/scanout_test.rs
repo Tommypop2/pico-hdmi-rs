@@ -127,7 +127,7 @@ fn main() -> ! {
     let mut led = pins.gpio7.into_push_pull_output();
 
     let (mut fb, video) = pico_hdmi_rs::init(
-        Config::new(sys_hz).with_pinout(HstxPinout::feather_rp2350()),
+        Config::new(sys_hz).with_pinout(HstxPinout::feather_rp2350_lanes_reversed()),
         HstxPeripherals {
             ctrl: pac.HSTX_CTRL,
             fifo: pac.HSTX_FIFO,

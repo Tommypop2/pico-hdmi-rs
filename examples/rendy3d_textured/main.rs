@@ -72,7 +72,7 @@ fn main() -> ! {
         &mut pac.RESETS,
     );
     let config = Config::new(clocks.system_clock.freq().to_Hz())
-        .with_pinout(HstxPinout::feather_rp2350())
+        .with_pinout(HstxPinout::feather_rp2350_lanes_reversed())
         .full_range(true);
     let hstx = HstxPeripherals {
         ctrl: pac.HSTX_CTRL,
